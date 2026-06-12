@@ -7,6 +7,7 @@ import typesense.exceptions
 
 from pyf.aggregator.db import TypesenceConnection, TypesensePackagesCollection
 from pyf.aggregator.logger import logger
+from pyf.aggregator.plugins import health_config as hc
 from pyf.aggregator.plugins.health_score import (
     calculate_recency_score_with_problems,
     calculate_docs_score_with_problems,
@@ -158,11 +159,11 @@ class HealthEnricher(TypesenceConnection, TypesensePackagesCollection):
 
             # Add GitHub activity problems
             if activity_bonus == 0:
-                if "no GitHub activity in 1+ year" not in problems_recency:
-                    problems_recency.append("no GitHub activity in 1+ year")
+                if hc.ACTIVITY_NONE_PROBLEM not in problems_recency:
+                    problems_recency.append(hc.ACTIVITY_NONE_PROBLEM)
             elif activity_bonus <= 3:
-                if "limited GitHub activity (6+ months)" not in problems_recency:
-                    problems_recency.append("limited GitHub activity (6+ months)")
+                if hc.ACTIVITY_LIMITED_PROBLEM not in problems_recency:
+                    problems_recency.append(hc.ACTIVITY_LIMITED_PROBLEM)
 
         # Bonus 3: Issue management (up to +10 points)
         # Only calculate if we have both stars and open_issues data
@@ -177,9 +178,9 @@ class HealthEnricher(TypesenceConnection, TypesensePackagesCollection):
                 github_bonus += issue_bonus
 
                 # Add issue ratio bonus (only when bonus applies)
-                if issue_bonus >= 5:
-                    if "good issue management" not in bonuses_metadata:
-                        bonuses_metadata.append("good issue management")
+                if issue_bonus >= hc.ISSUE_GOOD_BONUS_THRESHOLD:
+                    if hc.ISSUE_GOOD_BONUS not in bonuses_metadata:
+                        bonuses_metadata.append(hc.ISSUE_GOOD_BONUS)
 
         # Build new breakdown structure with points, max_points, problems, and bonuses
         breakdown = {
@@ -234,18 +235,7 @@ class HealthEnricher(TypesenceConnection, TypesensePackagesCollection):
             - 1 point: 10-49 stars
             - 0 points: < 10 stars
         """
-        if stars >= 1000:
-            return 10
-        elif stars >= 500:
-            return 7
-        elif stars >= 100:
-            return 5
-        elif stars >= 50:
-            return 3
-        elif stars >= 10:
-            return 1
-        else:
-            return 0
+        return hc.score_at_least(stars, hc.STARS_BUCKETS)
 
     def _calculate_activity_bonus(self, github_updated_timestamp):
         """Calculate bonus based on recent GitHub activity.
@@ -270,16 +260,7 @@ class HealthEnricher(TypesenceConnection, TypesensePackagesCollection):
                 now - github_updated_timestamp
             ) / 86400  # Convert seconds to days
 
-            if age_days < 30:
-                return 10
-            elif age_days < 90:
-                return 7
-            elif age_days < 180:
-                return 5
-            elif age_days < 365:
-                return 3
-            else:
-                return 0
+            return hc.score_below(age_days, hc.ACTIVITY_BUCKETS)
         except (ValueError, TypeError):
             return 0
 
@@ -307,16 +288,7 @@ class HealthEnricher(TypesenceConnection, TypesensePackagesCollection):
         try:
             ratio = open_issues / stars
 
-            if ratio < 0.1:
-                return 10
-            elif ratio < 0.3:
-                return 7
-            elif ratio < 0.5:
-                return 5
-            elif ratio < 1.0:
-                return 3
-            else:
-                return 0
+            return hc.score_below(ratio, hc.ISSUE_RATIO_BUCKETS)
         except (ValueError, TypeError, ZeroDivisionError):
             return 0
 

@@ -891,6 +891,8 @@ To query for the "newest" version of a package, sort by `version_sortable:desc`.
 
 The health score is a 0-100 metric that indicates package quality and maintenance status. It's calculated by the `pyfa health` command, which should be run after `pyfa github` to include GitHub bonuses.
 
+All scoring thresholds and point values (the rubric below) live in a single data-driven table in `src/pyf/aggregator/plugins/health_config.py`; the category maxima are derived from it, so adjusting a threshold or weight there changes the score everywhere consistently.
+
 **Recommended workflow:**
 ```shell
 pyfa pypi -f -p plone         # Index packages

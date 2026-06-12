@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import re
 import time
 
+from pyf.aggregator.plugins import health_config as hc
 from pyf.aggregator.plugins.screenshot_detector import detect_screenshots
 
 
@@ -70,9 +71,10 @@ def process(identifier, data):
     data["health_score_last_calculated"] = int(time.time())
 
 
-MAX_RECENCY_POINTS = 40
-MAX_DOCS_POINTS = 18  # Base points only, bonuses are extra credit
-MAX_METADATA_POINTS = 30
+# Category maxima are derived in plugins/health_config.py; re-exported here for callers.
+MAX_RECENCY_POINTS = hc.MAX_RECENCY_POINTS
+MAX_DOCS_POINTS = hc.MAX_DOCS_POINTS  # Base points only, bonuses are extra credit
+MAX_METADATA_POINTS = hc.MAX_METADATA_POINTS
 
 
 def calculate_recency_score_with_problems(upload_timestamp):
@@ -112,23 +114,10 @@ def calculate_recency_score_with_problems(upload_timestamp):
         now = datetime.now(timezone.utc)
         age_days = (now - upload_dt).days
 
-        if age_days < 180:  # < 6 months
-            return 40, problems, bonuses, MAX_RECENCY_POINTS
-        elif age_days < 365:  # 6-12 months
-            problems.append("last release over 6 months ago")
-            return 30, problems, bonuses, MAX_RECENCY_POINTS
-        elif age_days < 730:  # 1-2 years
-            problems.append("last release over 1 year ago")
-            return 20, problems, bonuses, MAX_RECENCY_POINTS
-        elif age_days < 1095:  # 2-3 years
-            problems.append("last release over 2 years ago")
-            return 10, problems, bonuses, MAX_RECENCY_POINTS
-        elif age_days < 1825:  # 3-5 years
-            problems.append("last release over 3 years ago")
-            return 5, problems, bonuses, MAX_RECENCY_POINTS
-        else:  # > 5 years
-            problems.append("last release over 5 years ago")
-            return 0, problems, bonuses, MAX_RECENCY_POINTS
+        points, problem = hc.recency_lookup(age_days)
+        if problem:
+            problems.append(problem)
+        return points, problems, bonuses, MAX_RECENCY_POINTS
     except (ValueError, TypeError, AttributeError, OSError):
         problems.append("no release timestamp")
         return 0, problems, bonuses, MAX_RECENCY_POINTS
@@ -201,30 +190,32 @@ def calculate_docs_score_with_problems(data):
     docs_url = data.get("docs_url")
     has_docs_url = bool(docs_url) and is_meaningful_docs_url(docs_url)
     if has_docs_url:
-        score += 4
-        bonuses.append({"reason": "has dedicated docs URL", "points": 4})
+        score += hc.DOCS_URL_POINTS
+        bonuses.append({"reason": hc.DOCS_URL_REASON, "points": hc.DOCS_URL_POINTS})
 
     # Check for meaningful description (18 points)
     description = data.get("description", "")
-    if description and len(description) > 150:
-        score += 18
+    if description and len(description) > hc.MIN_DESCRIPTION_CHARS:
+        score += hc.DESCRIPTION_POINTS
     else:
-        problems.append("description too short (<150 chars)")
+        problems.append(hc.DESCRIPTION_TOO_SHORT_PROBLEM)
 
     # Check for project URLs (documentation, homepage, etc.) (3 points, bonus)
     project_urls = data.get("project_urls", {})
     has_doc_project_url = False
     if project_urls:
         # Look for documentation-related URLs
-        doc_keywords = ["documentation", "docs", "homepage", "home"]
         for key, url in project_urls.items():
-            if any(kw in key.lower() for kw in doc_keywords):
+            if any(kw in key.lower() for kw in hc.DOC_URL_KEYWORDS):
                 # Validate the URL points to real documentation
                 if is_meaningful_docs_url(url):
                     has_doc_project_url = True
-                    score += 3
+                    score += hc.DOC_PROJECT_URL_POINTS
                     bonuses.append(
-                        {"reason": "has documentation project URL", "points": 3}
+                        {
+                            "reason": hc.DOC_PROJECT_URL_REASON,
+                            "points": hc.DOC_PROJECT_URL_POINTS,
+                        }
                     )
                     break
 
@@ -236,18 +227,22 @@ def calculate_docs_score_with_problems(data):
     readme_word_count = count_words(first_chapter) + count_words(main_content)
 
     # If README < 500 words AND no docs_url AND no documentation links: report problem
-    if readme_word_count < 500 and not has_docs_url and not has_doc_project_url:
-        problems.append(
-            "not enough documentation (extend README to 500+ words or add documentation link)"
-        )
+    if (
+        readme_word_count < hc.README_WORD_THRESHOLD
+        and not has_docs_url
+        and not has_doc_project_url
+    ):
+        problems.append(hc.NOT_ENOUGH_DOCS_PROBLEM)
 
     # Check for meaningful screenshots (5 points, bonus only - no penalty when missing)
     description_html = data.get("description", "")
     if description_html:
         screenshot_result = detect_screenshots(description_html)
         if screenshot_result["has_screenshots"]:
-            score += 5
-            bonuses.append({"reason": "has meaningful screenshots", "points": 5})
+            score += hc.SCREENSHOT_POINTS
+            bonuses.append(
+                {"reason": hc.SCREENSHOT_REASON, "points": hc.SCREENSHOT_POINTS}
+            )
 
     return score, problems, bonuses, MAX_DOCS_POINTS
 
@@ -281,32 +276,32 @@ def calculate_metadata_score_with_problems(data):
     has_author = bool(data.get("author"))
 
     if has_maintainer or has_author:
-        score += 10
+        score += hc.MAINTAINER_POINTS
     else:
         # Both missing - report both problems
-        problems.append("no maintainer info")
-        problems.append("no author info")
+        problems.append(hc.NO_MAINTAINER_PROBLEM)
+        problems.append(hc.NO_AUTHOR_PROBLEM)
 
     # Check for license
     if data.get("license"):
-        score += 10
+        score += hc.LICENSE_POINTS
     else:
-        problems.append("no license")
+        problems.append(hc.NO_LICENSE_PROBLEM)
 
     # Check for classifiers (PyPI) or keywords (npm)
     registry = data.get("registry", "pypi")
     if registry == "npm":
         keywords = data.get("keywords", [])
-        if len(keywords) >= 3:
-            score += 10
+        if len(keywords) >= hc.MIN_KEYWORDS:
+            score += hc.CLASSIFIER_POINTS
         else:
-            problems.append("fewer than 3 keywords")
+            problems.append(hc.FEW_KEYWORDS_PROBLEM)
     else:
         classifiers = data.get("classifiers", [])
-        if len(classifiers) >= 3:
-            score += 10
+        if len(classifiers) >= hc.MIN_CLASSIFIERS:
+            score += hc.CLASSIFIER_POINTS
         else:
-            problems.append("fewer than 3 classifiers")
+            problems.append(hc.FEW_CLASSIFIERS_PROBLEM)
 
     return score, problems, bonuses, MAX_METADATA_POINTS
 
