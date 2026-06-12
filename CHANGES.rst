@@ -4,6 +4,13 @@ Changelog
 1.0.0 (unreleased)
 ------------------
 
+- PyPI discovery: full fetches (``pyfa pypi -f -p <profile>``) now enumerate matching
+  package names via the public BigQuery dataset
+  ``bigquery-public-data.pypi.distribution_metadata`` (server-side classifier filter) when
+  ``BIGQUERY_PROJECT`` and a token (``BIGQUERY_TOKEN`` or ``gcloud auth print-access-token``)
+  are configured, instead of scanning the whole Simple index. Optional and std-lib/requests
+  only; falls back to the Simple-index scan when unconfigured. Incremental (RSS) and
+  ``--refresh-from-pypi`` are unaffected.
 - GitHub enrichment: fetch repo stats (stars, watchers, open issues, last update) in
   batches of up to 50 repos via a single GraphQL query instead of one REST call per repo;
   top-5 contributors are fetched from the REST contributors endpoint. The PyGithub

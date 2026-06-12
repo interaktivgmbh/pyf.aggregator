@@ -320,11 +320,22 @@ uv run pyfa pypi -f -p django    # CLI -p overrides DEFAULT_PROFILE
 PyPI's XML-RPC API (including `browse()`, `search()`, and `changelog()`) is deprecated
 and partially decommissioned, so the aggregator uses only the supported APIs:
 
-- **Simple/Index API** (`/simple`) to list all project names — there is no server-side
-  classifier filter, so the `Framework :: Plone` (or profile) filter is applied client-side
-  on each package's metadata.
+- **BigQuery** (preferred for full fetches) — the public dataset
+  `bigquery-public-data.pypi.distribution_metadata` filters by trove classifier
+  **server-side**, so a profile fetch enumerates only the few hundred matching package
+  names instead of the whole index. This path is used automatically when a profile
+  (classifier) is set **and** BigQuery is configured (`BIGQUERY_PROJECT` plus a token from
+  `BIGQUERY_TOKEN` or `gcloud auth print-access-token`). It is std-lib/`requests` only — no
+  Google SDK. As a guard, `has_classifiers()` still re-checks each fetched package.
+- **Simple/Index API** (`/simple`) — the automatic fallback when BigQuery is not
+  configured. It lists every project name (no server-side classifier filter), so the
+  `Framework :: Plone` (or profile) filter is applied client-side on each package's
+  metadata. This works without any GCP setup but is much slower.
 - **JSON API** (`/pypi/{name}/json`) for per-package and per-version metadata.
 - **RSS feeds** (`/rss/updates.xml`, `/rss/packages.xml`) for incremental discovery.
+
+BigQuery only affects full-fetch discovery; incremental (RSS) and `--refresh-from-pypi`
+(names from Typesense) are unchanged.
 
 **Incremental mode caveat:** the RSS feeds only expose the latest ~40 entries per feed. If
 more than ~40 relevant packages change between runs, updates can be silently missed (the run

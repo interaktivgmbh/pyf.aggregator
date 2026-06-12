@@ -5,6 +5,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from itertools import islice
 from pathlib import Path
+from pyf.aggregator.bigquery import BigQueryClient
 from pyf.aggregator.logger import logger
 
 import feedparser
@@ -227,14 +228,86 @@ class Aggregator:
 
     @property
     def _all_package_ids(self):
-        """Get all package ids by pypi simple index.
+        """Candidate package ids, narrowed by classifier via BigQuery when configured.
 
-        There is no server-side classifier filter in the supported PyPI APIs
-        (XML-RPC browse() is deprecated/rate-limited), so this yields every
-        project name. Classifier filtering happens downstream in
-        _fetch_package_metadata via has_classifiers() on each package's JSON.
+        Discovery prefers the public BigQuery PyPI dataset, which filters by trove
+        classifier server-side (only when ``filter_troove`` is set and BigQuery is
+        configured in the environment). Otherwise it falls back to scanning the full PyPI
+        Simple index. Either way ``filter_name``/``limit`` are applied here, and
+        ``has_classifiers()`` still re-checks each fetched package downstream as a guard.
         """
-        logger.info("Fetching package list from PyPI Simple API...")
+        names = self._bigquery_package_ids()
+        if names is not None:
+            logger.info(
+                f"Found {len(names)} packages via BigQuery for {self.filter_troove}"
+            )
+        else:
+            names = self._simple_index_names()
+
+        # Apply name filter and limit, then count what is actually processed.
+        filtered_packages = [
+            package_id
+            for package_id in names
+            if not self.filter_name or self.filter_name in package_id
+        ]
+
+        if self.limit:
+            self._total_packages = min(len(filtered_packages), self.limit)
+        else:
+            self._total_packages = len(filtered_packages)
+
+        logger.info(f"{self._total_packages} packages to process.")
+
+        count = 0
+        for package_id in filtered_packages:
+            if self.limit and count >= self.limit:
+                return
+            count += 1
+            yield package_id
+
+    def _bigquery_package_ids(self):
+        """Distinct names for the profile's classifiers via BigQuery, or ``None``.
+
+        Returns ``None`` (so the caller falls back to the Simple index) when no classifier
+        filter is set, BigQuery is not configured, or the query yields nothing.
+        """
+        if not self.filter_troove:
+            return None
+
+        client = BigQueryClient.from_env()
+        if client is None:
+            logger.info(
+                "BigQuery not configured (set BIGQUERY_PROJECT and credentials) — "
+                "falling back to the PyPI Simple index"
+            )
+            return None
+
+        classifiers = (
+            self.filter_troove
+            if isinstance(self.filter_troove, (list, tuple))
+            else [self.filter_troove]
+        )
+
+        seen = {}
+        for classifier in classifiers:
+            for name in client.list_names_for_classifier(classifier):
+                seen.setdefault(name.lower(), name)
+
+        if not seen:
+            logger.warning(
+                "BigQuery returned no packages for %s — falling back to the Simple index",
+                self.filter_troove,
+            )
+            return None
+
+        return sorted(seen.values(), key=str.lower)
+
+    def _simple_index_names(self):
+        """Every project name from the PyPI Simple index (unfiltered by classifier)."""
+        logger.info(
+            "Fetching package list from PyPI Simple API "
+            "(no server-side classifier filter; filtered downstream)..."
+        )
 
         pypi_index_url = self.pypi_base_url + "/simple"
         # Use PyPI Simple API JSON format
@@ -280,30 +353,9 @@ class Aggregator:
         if not projects:
             raise ValueError(f"Empty projects list from {pypi_index_url}")
 
-        # Filter and count packages
-        filtered_packages = []
-        for project in projects:
-            package_id = project.get("name")
-            if not package_id:
-                continue
-            if self.filter_name and self.filter_name not in package_id:
-                continue
-            filtered_packages.append(package_id)
-
-        # Apply limit and store total
-        if self.limit:
-            self._total_packages = min(len(filtered_packages), self.limit)
-        else:
-            self._total_packages = len(filtered_packages)
-
-        logger.info(f"Got {len(projects)} projects, {self._total_packages} to process.")
-
-        count = 0
-        for package_id in filtered_packages:
-            if self.limit and count >= self.limit:
-                return
-            count += 1
-            yield package_id
+        names = [p.get("name") for p in projects if p.get("name")]
+        logger.info(f"Got {len(names)} projects from the Simple index.")
+        return names
 
     def _package_updates(self, since):
         """Get package updates since given timestamp using RSS feeds.

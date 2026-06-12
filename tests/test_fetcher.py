@@ -912,3 +912,107 @@ class TestIncrementalClassifierFilter:
 
         names = [identifier for identifier, _ in results]
         assert "requests-2.31.0" in names
+
+
+class TestBigQueryDiscovery:
+    """Test the BigQuery discovery path in _all_package_ids (with Simple fallback)."""
+
+    @responses.activate
+    def test_uses_bigquery_when_configured(self):
+        """When BigQuery is configured, package ids come from it (no Simple-index call)."""
+        fake_client = MagicMock()
+        fake_client.list_names_for_classifier.return_value = [
+            "plone.api",
+            "plone.restapi",
+        ]
+
+        # No Simple-index response is registered: if the code fell back to the Simple
+        # index, responses would raise a ConnectionError and fail the test.
+        with patch(
+            "pyf.aggregator.fetcher.BigQueryClient.from_env", return_value=fake_client
+        ):
+            aggregator = Aggregator(mode="first", filter_troove="Framework :: Plone")
+            package_ids = list(aggregator._all_package_ids)
+
+        assert package_ids == ["plone.api", "plone.restapi"]
+        fake_client.list_names_for_classifier.assert_called_once_with(
+            "Framework :: Plone"
+        )
+
+    @responses.activate
+    def test_unions_multiple_classifiers(self):
+        """Names for a list of classifiers are unioned and de-duplicated case-insensitively."""
+        fake_client = MagicMock()
+        fake_client.list_names_for_classifier.side_effect = [
+            ["plone.api", "Plone"],
+            ["plone.api", "collective.foo"],
+        ]
+
+        with patch(
+            "pyf.aggregator.fetcher.BigQueryClient.from_env", return_value=fake_client
+        ):
+            aggregator = Aggregator(
+                mode="first",
+                filter_troove=["Framework :: Plone", "Framework :: Plone :: 6.0"],
+            )
+            package_ids = list(aggregator._all_package_ids)
+
+        assert package_ids == ["collective.foo", "Plone", "plone.api"]
+        assert fake_client.list_names_for_classifier.call_count == 2
+
+    @responses.activate
+    def test_falls_back_to_simple_when_unconfigured(self, sample_simple_api_response):
+        """When BigQuery is not configured, discovery uses the Simple index."""
+        responses.add(
+            responses.GET,
+            re.compile(r"https://pypi\.org/+simple"),
+            json=sample_simple_api_response,
+            status=200,
+        )
+
+        with patch("pyf.aggregator.fetcher.BigQueryClient.from_env", return_value=None):
+            aggregator = Aggregator(mode="first", filter_troove="Framework :: Plone")
+            package_ids = list(aggregator._all_package_ids)
+
+        # all Simple-index names are returned (classifier filtering happens downstream)
+        assert "plone.api" in package_ids
+        assert "requests" in package_ids
+
+    @responses.activate
+    def test_empty_bigquery_result_falls_back_to_simple(
+        self, sample_simple_api_response
+    ):
+        """An empty BigQuery result falls back to the Simple index rather than indexing nothing."""
+        responses.add(
+            responses.GET,
+            re.compile(r"https://pypi\.org/+simple"),
+            json=sample_simple_api_response,
+            status=200,
+        )
+        fake_client = MagicMock()
+        fake_client.list_names_for_classifier.return_value = []
+
+        with patch(
+            "pyf.aggregator.fetcher.BigQueryClient.from_env", return_value=fake_client
+        ):
+            aggregator = Aggregator(mode="first", filter_troove="Framework :: Plone")
+            package_ids = list(aggregator._all_package_ids)
+
+        assert "plone.api" in package_ids
+
+    @responses.activate
+    def test_skips_bigquery_without_filter_troove(self, sample_simple_api_response):
+        """Without a classifier filter, BigQuery is not consulted at all."""
+        responses.add(
+            responses.GET,
+            re.compile(r"https://pypi\.org/+simple"),
+            json=sample_simple_api_response,
+            status=200,
+        )
+
+        with patch("pyf.aggregator.fetcher.BigQueryClient.from_env") as mock_from_env:
+            aggregator = Aggregator(mode="first")  # no filter_troove
+            package_ids = list(aggregator._all_package_ids)
+
+        mock_from_env.assert_not_called()
+        assert "plone.api" in package_ids
