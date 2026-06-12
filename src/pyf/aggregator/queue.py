@@ -2,16 +2,16 @@ from celery import Celery
 from celery.exceptions import SoftTimeLimitExceeded
 from celery.schedules import crontab
 from dotenv import load_dotenv
-from github import Github
-from github import RateLimitExceededException
-from github import UnknownObjectException
 from pyf.aggregator.db import TypesenceConnection, TypesensePackagesCollection
 from pyf.aggregator.fetcher import Aggregator
+from pyf.aggregator.github_client import (
+    GitHubClient,
+    GitHubRateLimitError,
+    repo_identifier_from_data,
+)
 from pyf.aggregator.logger import logger
 
 import os
-import re
-import time
 from urllib.parse import urlparse
 
 
@@ -57,9 +57,6 @@ CELERY_WORKER_PREFETCH_MULTIPLIER = int(
 CELERY_TASK_SOFT_TIME_LIMIT = int(os.getenv("CELERY_TASK_SOFT_TIME_LIMIT", 300))
 CELERY_TASK_TIME_LIMIT = int(os.getenv("CELERY_TASK_TIME_LIMIT", 600))
 
-# GitHub URL regex pattern
-github_regex = re.compile(r"^(http[s]{0,1}:\/\/|www\.)github\.com/(.+/.+)")
-
 # Fields to preserve during refresh (not available from PyPI)
 GITHUB_FIELDS = [
     "github_stars",
@@ -70,15 +67,9 @@ GITHUB_FIELDS = [
     "contributors",
 ]
 
-# GitHub API field mapping
-GH_KEYS_MAP = {
-    "stars": "stargazers_count",
-    "open_issues": "open_issues",
-    "is_archived": "archived",
-    "watchers": "subscribers_count",
-    "updated": "updated_at",
-    "gh_url": "html_url",
-}
+# Single-repo GitHub client for the per-package task. wait_on_rate_limit is disabled so a
+# rate limit re-queues the task (via Celery retry) instead of blocking a worker thread.
+_github_client = GitHubClient(wait_on_rate_limit=False)
 
 app = Celery(
     "pyf-aggregator",
@@ -365,7 +356,7 @@ def update_github(self, package_id):
             }
 
         # Extract GitHub repository identifier from package metadata
-        repo_identifier = _get_package_repo_identifier(document)
+        repo_identifier = repo_identifier_from_data(document)
 
         if not repo_identifier:
             logger.debug(f"No GitHub URL found for package: {package_id}")
@@ -390,13 +381,15 @@ def update_github(self, package_id):
             }
 
         # Update Typesense document with GitHub data
+        github = gh_data["github"]
         update_document = {
-            "github_stars": gh_data["github"]["stars"],
-            "github_watchers": gh_data["github"]["watchers"],
-            "github_updated": gh_data["github"]["updated"].timestamp(),
-            "github_open_issues": gh_data["github"]["open_issues"],
-            "github_url": gh_data["github"]["gh_url"],
+            "github_stars": github["stars"],
+            "github_watchers": github["watchers"],
+            "github_open_issues": github["open_issues"],
+            "github_url": github["gh_url"],
         }
+        if github.get("updated") is not None:
+            update_document["github_updated"] = github["updated"].timestamp()
 
         indexer.client.collections[TYPESENSE_COLLECTION].documents[package_id].update(
             update_document
@@ -405,7 +398,7 @@ def update_github(self, package_id):
         logger.info(f"Successfully updated GitHub data for package: {package_id}")
         return {"status": "updated", "package_id": package_id, "repo": repo_identifier}
 
-    except RateLimitExceededException as e:
+    except GitHubRateLimitError as e:
         logger.warning(f"GitHub rate limit exceeded for {package_id}, will retry later")
         # Retry after rate limit cooldown
         try:
@@ -430,66 +423,31 @@ def update_github(self, package_id):
             return {"status": "failed", "reason": str(e), "package_id": package_id}
 
 
-def _get_package_repo_identifier(data):
-    """
-    Extract GitHub repository identifier from package metadata.
-
-    Searches home_page, project_url, url, and project_urls for a GitHub URL and
-    extracts the owner/repo identifier.
-
-    Args:
-        data (dict): Package document data from Typesense.
-
-    Returns:
-        str: GitHub repo identifier (e.g., "plone/plone.api") or None if not found.
-    """
-    urls = [data.get("home_page"), data.get("project_url"), data.get("url")] + list(
-        (data.get("project_urls") or {}).values()
-    )
-    for url in urls:
-        if not url:
-            continue
-        match = github_regex.match(url)
-        if match:
-            repo_identifier_parts = match.groups()[-1].split("/")
-            repo_identifier = "/".join(repo_identifier_parts[0:2])
-            return repo_identifier
-    return None
-
-
 def _get_github_data(repo_identifier):
     """
-    Return stats from a given Github repository.
+    Return stats from a given GitHub repository via the shared GraphQL client.
 
     Args:
         repo_identifier (str): GitHub repository identifier (e.g., "plone/plone.api").
 
     Returns:
         dict: Dictionary with 'github' key containing repo stats, or empty dict on error.
-    """
-    github = Github(GITHUB_TOKEN or None)
 
-    while True:
-        try:
-            repo = github.get_repo(repo_identifier)
-        except UnknownObjectException:
-            logger.warning(
-                f"GitHub API 404: repository '{repo_identifier}' not found - "
-                "check if package metadata has incorrect URL"
-            )
-            return {}
-        except RateLimitExceededException:
-            reset_time = github.rate_limiting_resettime
-            delta = reset_time - time.time()
-            logger.info(
-                f"Waiting until {reset_time} (UTC) reset time to perform more Github requests."
-            )
-            time.sleep(delta)
-        else:
-            data = {"github": {}}
-            for key, key_github in GH_KEYS_MAP.items():
-                data["github"][key] = getattr(repo, key_github)
-            return data
+    Raises:
+        GitHubRateLimitError: when rate-limited, so the caller can re-queue the task.
+    """
+    if not _github_client.available():
+        logger.warning(
+            "GITHUB_TOKEN not set — GitHub GraphQL requires authentication; "
+            f"cannot fetch {repo_identifier}"
+        )
+        return {}
+
+    return _github_client.fetch_repo(repo_identifier, with_contributors=False)
+
+
+# Backwards-compatible alias: repo-URL extraction now lives in github_client.
+_get_package_repo_identifier = repo_identifier_from_data
 
 
 #### RSS deduplication helpers

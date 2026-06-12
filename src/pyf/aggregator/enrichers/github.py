@@ -1,26 +1,12 @@
 from argparse import ArgumentParser
 from datetime import datetime
-from dotenv import load_dotenv
-from pyf.aggregator.db import TypesenceConnection, TypesensePackagesCollection
-from pyf.aggregator.logger import logger
 from pprint import pprint
-from github import Github
-from github import RateLimitExceededException
-from github import UnknownObjectException
-
-import functools
-import re
-import time
-import os
 
 import typesense.exceptions
 
-load_dotenv()
-
-GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
-# GitHub API rate limits: 5000 req/hour authenticated (~1.4/sec), 60/hour unauthenticated
-# Default 0.75s delay = ~1.3 req/sec, staying just under the authenticated limit
-GITHUB_REQUEST_DELAY = float(os.getenv("GITHUB_REQUEST_DELAY", 0.75))
+from pyf.aggregator.db import TypesenceConnection, TypesensePackagesCollection
+from pyf.aggregator.github_client import GitHubClient, repo_identifier_from_data
+from pyf.aggregator.logger import logger
 
 
 def add_subcommand_args(parser):
@@ -42,64 +28,22 @@ def add_subcommand_args(parser):
     )
 
 
-# Regex patterns for extracting GitHub repository from various URL formats
-# Standard HTTPS/HTTP URLs
-github_regex = re.compile(r"^(http[s]{0,1}:\/\/|www\.)github\.com/(.+/.+)")
-# Git protocol URLs (git://github.com/owner/repo.git)
-github_git_regex = re.compile(r"^git:\/\/github\.com/([^/]+/[^/]+?)(?:\.git)?$")
-# Git+HTTPS URLs (git+https://github.com/owner/repo.git)
-github_git_https_regex = re.compile(
-    r"^git\+https:\/\/github\.com/([^/]+/[^/]+?)(?:\.git)?$"
-)
-# Git+SSH URLs (git+ssh://git@github.com/owner/repo.git)
-github_git_ssh_regex = re.compile(
-    r"^git\+ssh:\/\/git@github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$"
-)
-# SSH URLs (git@github.com:owner/repo.git)
-github_ssh_regex = re.compile(r"^git@github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$")
-
-GH_KEYS_MAP = {
-    "stars": "stargazers_count",
-    "open_issues": "open_issues",
-    "is_archived": "archived",
-    "watchers": "subscribers_count",
-    "updated": "updated_at",
-    "gh_url": "html_url",
-}
-
-
-def memoize(obj):
-    """Decorator for memoizing the return value."""
-    cache = obj.cache = {}
-
-    @functools.wraps(obj)
-    def memoizer(*args, **kwargs):
-        key = args[1]
-        if key not in cache:
-            cache[key] = obj(*args, **kwargs)
-        return cache[key]
-
-    return memoizer
-
-
 class Enricher(TypesenceConnection, TypesensePackagesCollection):
-    """
-    Enrich pyf data with data from Github
-    """
+    """Enrich pyf data with data from GitHub (batched GraphQL stats + REST contributors)."""
 
     def __init__(self):
         super().__init__()
-        self._last_github_request = 0
-
-    def _apply_github_rate_limit(self):
-        """Apply rate limiting delay between GitHub API requests."""
-        elapsed = time.time() - self._last_github_request
-        if elapsed < GITHUB_REQUEST_DELAY:
-            sleep_time = GITHUB_REQUEST_DELAY - elapsed
-            time.sleep(sleep_time)
-        self._last_github_request = time.time()
+        # self.client is the Typesense client (from TypesenceConnection); GitHub is separate.
+        self.github = GitHubClient(wait_on_rate_limit=True)
 
     def run(self, target=None, package_name=None, verbose=False):
+        if not self.github.available():
+            logger.warning(
+                "GITHUB_TOKEN not set — GitHub GraphQL requires authentication; "
+                "skipping enrichment"
+            )
+            return
+
         search_parameters = {
             "q": "*",
             "query_by": "name",
@@ -129,66 +73,81 @@ class Enricher(TypesenceConnection, TypesensePackagesCollection):
         for p in range(0, found, per_page):
             page += 1
             results = self.ts_search(target, search_parameters, page)
-            for group in results["grouped_hits"]:
-                for item in group["hits"]:
-                    data = item["document"]
-
-                    if verbose:
-                        print(f"\n{'=' * 60}")
-                        print(f"=== Processing package: {data.get('name')} ===")
-                        print(f"{'=' * 60}")
-                        print("\n--- Typesense Document (PyPI data) ---")
-                        pprint(data)
-
-                    package_repo_identifier = self.get_package_repo_identifier(data)
-                    if not package_repo_identifier:
-                        if verbose:
-                            print("\n--- No GitHub repository found ---")
-                        continue
-
-                    if verbose:
-                        print(f"\n--- GitHub Repository: {package_repo_identifier} ---")
-
-                    gh_data = self._get_github_data(
-                        package_repo_identifier, verbose=verbose
-                    )
-                    if not gh_data:
-                        logger.warning(
-                            f"GitHub repository not found for package '{data.get('name')}': "
-                            f"{package_repo_identifier}"
-                        )
-                        if verbose:
-                            print("--- No GitHub data available ---")
-                        continue
-
-                    if verbose:
-                        print("\n--- Enrichment Result ---")
-                        pprint(
-                            {
-                                "github_stars": gh_data["github"]["stars"],
-                                "github_watchers": gh_data["github"]["watchers"],
-                                "github_updated": gh_data["github"]["updated"],
-                                "github_open_issues": gh_data["github"]["open_issues"],
-                                "github_url": gh_data["github"]["gh_url"],
-                            }
-                        )
-
-                    enrich_counter += 1
-                    self.update_doc(target, data["id"], gh_data, page, enrich_counter)
+            enrich_counter = self._enrich_page(
+                target, results, page, enrich_counter, verbose
+            )
         logger.info(f"[{datetime.now()}] done")
 
+    def _enrich_page(self, target, results, page, enrich_counter, verbose):
+        """Resolve every repo on this page in one batched GraphQL call, then update docs."""
+        page_items = []  # (data, repo_identifier)
+        for group in results["grouped_hits"]:
+            for item in group["hits"]:
+                data = item["document"]
+
+                if verbose:
+                    print(f"\n{'=' * 60}")
+                    print(f"=== Processing package: {data.get('name')} ===")
+                    print(f"{'=' * 60}")
+                    print("\n--- Typesense Document (PyPI data) ---")
+                    pprint(data)
+
+                repo_identifier = repo_identifier_from_data(data)
+                if not repo_identifier:
+                    if verbose:
+                        print("\n--- No GitHub repository found ---")
+                    continue
+
+                if verbose:
+                    print(f"\n--- GitHub Repository: {repo_identifier} ---")
+                page_items.append((data, repo_identifier))
+
+        identifiers = [identifier for _, identifier in page_items]
+        repo_map = self.github.fetch_repos(identifiers, with_contributors=True)
+
+        for data, repo_identifier in page_items:
+            gh_data = repo_map.get(repo_identifier)
+            if not gh_data:
+                logger.warning(
+                    f"GitHub repository not found for package '{data.get('name')}': "
+                    f"{repo_identifier}"
+                )
+                if verbose:
+                    print("--- No GitHub data available ---")
+                continue
+
+            if verbose:
+                print("\n--- Enrichment Result ---")
+                pprint(
+                    {
+                        "github_stars": gh_data["github"]["stars"],
+                        "github_watchers": gh_data["github"]["watchers"],
+                        "github_updated": gh_data["github"]["updated"],
+                        "github_open_issues": gh_data["github"]["open_issues"],
+                        "github_url": gh_data["github"]["gh_url"],
+                    }
+                )
+
+            enrich_counter += 1
+            self.update_doc(target, data["id"], gh_data, page, enrich_counter)
+
+        return enrich_counter
+
     def update_doc(self, target, id, data, page, enrich_counter):
+        github = data["github"]
         document = {
-            "github_stars": data["github"]["stars"],
-            "github_watchers": data["github"]["watchers"],
-            "github_updated": data["github"]["updated"].timestamp(),
-            "github_open_issues": data["github"]["open_issues"],
-            "github_url": data["github"]["gh_url"],
+            "github_stars": github["stars"],
+            "github_watchers": github["watchers"],
+            "github_open_issues": github["open_issues"],
+            "github_url": github["gh_url"],
         }
 
+        if github.get("updated") is not None:
+            document["github_updated"] = github["updated"].timestamp()
+
         # Include contributors if available
-        if data["github"].get("contributors"):
-            document["contributors"] = data["github"]["contributors"]
+        if github.get("contributors"):
+            document["contributors"] = github["contributors"]
 
         try:
             self.client.collections[target].documents[id].update(document)
@@ -203,133 +162,8 @@ class Enricher(TypesenceConnection, TypesensePackagesCollection):
         return self.client.collections[target].documents.search(search_parameters)
 
     def get_package_repo_identifier(self, data):
-        # Collect all potential URLs including npm-specific repository_url
-        urls = [
-            data.get("home_page"),
-            data.get("project_url"),
-            data.get("url"),
-            data.get("repository_url"),  # npm packages often have this
-        ] + list((data.get("project_urls") or {}).values())
-
-        for url in urls:
-            if not url:
-                continue
-
-            # Try standard HTTPS/HTTP URL first
-            match = github_regex.match(url)
-            if match:
-                repo_identifier_parts = match.groups()[-1].split("/")
-                repo_identifier = "/".join(repo_identifier_parts[0:2])
-                return repo_identifier
-
-            # Try git:// URL (common in npm packages)
-            match = github_git_regex.match(url)
-            if match:
-                return match.group(1)
-
-            # Try git+https:// URL (common in npm packages)
-            match = github_git_https_regex.match(url)
-            if match:
-                return match.group(1)
-
-            # Try git+ssh:// URL
-            match = github_git_ssh_regex.match(url)
-            if match:
-                return match.group(1)
-
-            # Try git@github.com: URL (SSH format)
-            match = github_ssh_regex.match(url)
-            if match:
-                return match.group(1)
-
-        logger.info(f"no github url repository found for {data.get('name')}")
-        return None
-
-    def _get_top_contributors(self, repo, limit=5):
-        """Get top N contributors from a GitHub repository.
-
-        Args:
-            repo: PyGithub Repository object
-            limit: Maximum number of contributors to return (default: 5)
-
-        Returns:
-            List of dicts with username, avatar_url, and contributions count
-        """
-        try:
-            contributors = []
-            for contributor in repo.get_contributors():
-                contributors.append(
-                    {
-                        "username": contributor.login,
-                        "avatar_url": contributor.avatar_url,
-                        "contributions": contributor.contributions,
-                    }
-                )
-                if len(contributors) >= limit:
-                    break
-            return contributors
-        except Exception as e:
-            logger.warning(f"Failed to fetch contributors for {repo.full_name}: {e}")
-            return []
-
-    @memoize
-    def _get_github_data(self, repo_identifier, verbose=False):
-        """Return stats from a given Github repository (e.g. Owner/repo)."""
-        # Apply rate limiting before making request
-        self._apply_github_rate_limit()
-        github = Github(GITHUB_TOKEN or None)
-        while True:
-            try:
-                repo = github.get_repo(repo_identifier)
-            except UnknownObjectException:
-                logger.warning(
-                    f"GitHub API 404: repository '{repo_identifier}' not found"
-                )
-                if verbose:
-                    print(f"GitHub repository not found: {repo_identifier}")
-                return {}
-            except RateLimitExceededException:
-                reset_time = github.rate_limiting_resettime
-                delta = reset_time - time.time()
-                logger.info(
-                    "Waiting until {} (UTC) reset time to perform more Github requests.".format(
-                        datetime.fromtimestamp(reset_time, tz=None).strftime(
-                            "%Y-%m-%d %H:%M:%S"
-                        )
-                    )
-                )
-                time.sleep(delta)
-            else:
-                if verbose:
-                    print("Raw GitHub API data:")
-                    raw_data = {
-                        "stargazers_count": repo.stargazers_count,
-                        "subscribers_count": repo.subscribers_count,
-                        "open_issues": repo.open_issues,
-                        "archived": repo.archived,
-                        "updated_at": str(repo.updated_at),
-                        "html_url": repo.html_url,
-                        "full_name": repo.full_name,
-                        "description": repo.description,
-                        "forks_count": repo.forks_count,
-                        "language": repo.language,
-                        "default_branch": repo.default_branch,
-                    }
-                    pprint(raw_data)
-
-                data = {"github": {}}
-                for key, key_github in GH_KEYS_MAP.items():
-                    data["github"][key] = getattr(repo, key_github)
-
-                # Fetch top contributors
-                contributors = self._get_top_contributors(repo)
-                data["github"]["contributors"] = contributors
-
-                if verbose and contributors:
-                    print("Top contributors:")
-                    pprint(contributors)
-
-                return data
+        # Thin delegate; repo-URL extraction lives in github_client (single source).
+        return repo_identifier_from_data(data)
 
 
 def run_command(args):

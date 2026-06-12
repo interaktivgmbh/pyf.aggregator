@@ -974,7 +974,7 @@ class TestUpdateGithubTask:
         self, celery_eager_mode, mock_typesense_client
     ):
         """Test that rate limit exceptions are handled and retried."""
-        from github import RateLimitExceededException
+        from pyf.aggregator.github_client import GitHubRateLimitError
 
         # Mock document with GitHub URL
         mock_document = {
@@ -995,7 +995,7 @@ class TestUpdateGithubTask:
         ):
             with patch(
                 "pyf.aggregator.queue._get_github_data",
-                side_effect=RateLimitExceededException(429, {}, {}),
+                side_effect=GitHubRateLimitError("rate limited"),
             ):
                 # In eager mode with propagates=True, retry exceptions are raised
                 with pytest.raises(Exception):
@@ -1285,79 +1285,65 @@ class TestGetGithubData:
     """Test the _get_github_data helper function."""
 
     def test_fetches_github_data_successfully(self):
-        """Test successful GitHub data fetching."""
+        """Test successful GitHub data fetching delegates to the shared client."""
         from pyf.aggregator.queue import _get_github_data
         from datetime import datetime
 
-        mock_repo = MagicMock()
-        mock_repo.stargazers_count = 100
-        mock_repo.subscribers_count = 20
-        mock_repo.open_issues = 15
-        mock_repo.archived = False
-        mock_repo.updated_at = datetime(2023, 6, 15, 12, 30, 0)
-        mock_repo.html_url = "https://github.com/plone/plone.api"
+        gh = {
+            "github": {
+                "stars": 100,
+                "watchers": 20,
+                "open_issues": 15,
+                "is_archived": False,
+                "updated": datetime(2023, 6, 15, 12, 30, 0),
+                "gh_url": "https://github.com/plone/plone.api",
+            }
+        }
 
-        with patch("pyf.aggregator.queue.Github") as mock_github_class:
-            mock_github = MagicMock()
-            mock_github.get_repo.return_value = mock_repo
-            mock_github_class.return_value = mock_github
+        with patch("pyf.aggregator.queue._github_client") as client:
+            client.available.return_value = True
+            client.fetch_repo.return_value = gh
 
             result = _get_github_data("plone/plone.api")
 
-            assert "github" in result
             assert result["github"]["stars"] == 100
-            assert result["github"]["watchers"] == 20
             assert result["github"]["open_issues"] == 15
-            assert result["github"]["is_archived"] is False
-            assert result["github"]["updated"] == datetime(2023, 6, 15, 12, 30, 0)
             assert result["github"]["gh_url"] == "https://github.com/plone/plone.api"
+            client.fetch_repo.assert_called_once_with(
+                "plone/plone.api", with_contributors=False
+            )
 
     def test_returns_empty_dict_when_repo_not_found(self):
-        """Test returns empty dict when GitHub repository not found."""
+        """Test returns empty dict when the client cannot resolve the repo."""
         from pyf.aggregator.queue import _get_github_data
-        from github import UnknownObjectException
 
-        with patch("pyf.aggregator.queue.Github") as mock_github_class:
-            mock_github = MagicMock()
-            mock_github.get_repo.side_effect = UnknownObjectException(404, {}, {})
-            mock_github_class.return_value = mock_github
+        with patch("pyf.aggregator.queue._github_client") as client:
+            client.available.return_value = True
+            client.fetch_repo.return_value = {}
 
-            result = _get_github_data("nonexistent/repo")
+            assert _get_github_data("nonexistent/repo") == {}
 
-            assert result == {}
-
-    def test_waits_and_retries_on_rate_limit(self):
-        """Test waits and retries when rate limit is exceeded."""
+    def test_returns_empty_dict_without_token(self):
+        """Test returns empty dict (no crash) when GitHub is unavailable (no token)."""
         from pyf.aggregator.queue import _get_github_data
-        from github import RateLimitExceededException
-        from datetime import datetime
-        import time
 
-        mock_repo = MagicMock()
-        mock_repo.stargazers_count = 50
-        mock_repo.subscribers_count = 10
-        mock_repo.open_issues = 5
-        mock_repo.archived = False
-        mock_repo.updated_at = datetime(2023, 6, 15, 12, 30, 0)
-        mock_repo.html_url = "https://github.com/testorg/testrepo"
+        with patch("pyf.aggregator.queue._github_client") as client:
+            client.available.return_value = False
 
-        with patch("pyf.aggregator.queue.Github") as mock_github_class:
-            with patch("time.sleep") as mock_sleep:
-                mock_github = MagicMock()
-                # First call raises rate limit, second call succeeds
-                mock_github.get_repo.side_effect = [
-                    RateLimitExceededException(429, {}, {}),
-                    mock_repo,
-                ]
-                mock_github.rate_limiting_resettime = time.time() + 1
-                mock_github_class.return_value = mock_github
+            assert _get_github_data("plone/plone.api") == {}
+            client.fetch_repo.assert_not_called()
 
-                result = _get_github_data("testorg/testrepo")
+    def test_raises_rate_limit_error(self):
+        """Test the rate-limit error propagates so the task can re-queue itself."""
+        from pyf.aggregator.queue import _get_github_data
+        from pyf.aggregator.github_client import GitHubRateLimitError
 
-                assert "github" in result
-                assert result["github"]["stars"] == 50
-                # Verify sleep was called (waiting for rate limit reset)
-                mock_sleep.assert_called_once()
+        with patch("pyf.aggregator.queue._github_client") as client:
+            client.available.return_value = True
+            client.fetch_repo.side_effect = GitHubRateLimitError("rate limited")
+
+            with pytest.raises(GitHubRateLimitError):
+                _get_github_data("testorg/testrepo")
 
 
 class TestQueueAllGithubUpdates:

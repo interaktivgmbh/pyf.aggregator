@@ -419,6 +419,13 @@ npm packages include additional fields:
 
 Enriches indexed packages with data from GitHub (stars, watchers, issues, contributors, etc.).
 
+Repository stats (stars, watchers, open issues, last update) are fetched in **batches of up
+to 50 repos through a single GitHub GraphQL query**, which keeps API usage far below the
+per-repo REST approach. The top-5 contributors are fetched per repo from the REST
+contributors endpoint (GraphQL does not expose them). Because GraphQL requires
+authentication, a `GITHUB_TOKEN` (or `GH_TOKEN`) **must be set** — without it the command
+logs a warning and skips enrichment.
+
 ```shell
 uv run pyfa github -t <collection_name>
 ```
@@ -462,7 +469,8 @@ This adds the following fields to each package (if a GitHub repository is found)
 - `github_url` - URL to the GitHub repository
 - `contributors` - Array of top 5 contributors with `username`, `avatar_url`, and `contributions` count
 
-**Note:** GitHub enrichment cache is shared across all profiles to minimize API calls.
+**Note:** Repos shared by several packages are de-duplicated within each batch, so a repo is
+queried only once per page even when multiple packages point at it.
 
 ### pyfa manage
 

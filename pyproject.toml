@@ -18,7 +18,6 @@ dependencies = [
     "lxml",
     "PyYAML",
     "requests",
-    "PyGithub",
     "typesense",
     "python-dotenv",
     "docutils",
