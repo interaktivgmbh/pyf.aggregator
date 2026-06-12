@@ -75,8 +75,6 @@ ignore = [
     "CHANGELOG.md",
     "htmlcov/*",
     "LICENSE.md",
-    "Makefile",
-    "mx.ini",
 ]
 
 [dependency-groups]
