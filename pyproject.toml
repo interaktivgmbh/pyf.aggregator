@@ -65,22 +65,12 @@ markers = [
     "integration: mark test as integration test requiring Typesense",
 ]
 
-[tool.isort]
-profile = "plone"
-src_paths = ["src", "tests"]
-
-[tool.black]
-target-version = ["py312"]
-include = "src,tests"
-
 [tool.codespell]
 ignore-words-list = "discreet,"
 
 [tool.check-manifest]
 ignore = [
     ".coverage",
-    ".flake8",
-    ".pre-commit-config.yaml",
     ".vscode/*",
     "CHANGELOG.md",
     "htmlcov/*",
