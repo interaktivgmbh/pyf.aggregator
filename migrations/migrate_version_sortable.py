@@ -15,15 +15,15 @@ above pre-releases regardless of version number, matching PyPI's behavior.
 
 Usage:
     # Dry run (shows what would be updated without making changes)
-    uv run python migrate_version_sortable.py --collection plone --dry-run
+    uv run python migrations/migrate_version_sortable.py --collection plone --dry-run
 
     # Execute migration
-    uv run python migrate_version_sortable.py --collection plone
+    uv run python migrations/migrate_version_sortable.py --collection plone
 
     # With verbose output
-    uv run python migrate_version_sortable.py --collection plone -v
+    uv run python migrations/migrate_version_sortable.py --collection plone -v
 
-DELETE THIS SCRIPT after migration is complete.
+One-off migration kept for reference / re-running on new collections.
 """
 
 import argparse
